@@ -15,7 +15,7 @@ $layout = New-Object Windows.Forms.TableLayoutPanel -Property @{
 [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute', 148))
 [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
 [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute', 100))
-foreach ($height in @(36, 36)) {
+foreach ($height in @(76, 36)) {
     [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', $height))
 }
 [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
@@ -23,16 +23,36 @@ foreach ($height in @(36, 36)) {
 [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 30))
 $form.Controls.Add($layout)
 
-function Add-FolderRow($caption, $initialPath, $row) {
+function Add-FolderRow($caption, $initialPath, $row, [switch]$Multiple) {
     $label = New-Object Windows.Forms.Label -Property @{ Text = $caption; Dock = 'Fill'; TextAlign = 'MiddleLeft' }
     $inputBox = New-Object Windows.Forms.TextBox -Property @{ Text = $initialPath; Dock = 'Fill'; AccessibleName = $caption }
     $browse = New-Object Windows.Forms.Button -Property @{ Text = 'Browse...'; Dock = 'Fill'; Tag = $inputBox; AccessibleName = "Browse $caption" }
+    if ($Multiple) {
+        $inputBox.Multiline = $true
+        $inputBox.WordWrap = $false
+        $inputBox.ScrollBars = 'Both'
+        $inputBox.AccessibleDescription = 'Enter one recording folder path per line.'
+        $browse.Text = 'Add folder...'
+        $browse.AccessibleName = 'Add recording folder'
+        $browse.Dock = 'Top'
+        $browse.Height = 30
+    }
     $browse.Add_Click({
         param($sender, $eventArgs)
+        $target = $sender.Tag
         $dialog = New-Object Windows.Forms.FolderBrowserDialog -Property @{ ShowNewFolderButton = $false }
         try {
-            $dialog.SelectedPath = $sender.Tag.Text
-            if ($dialog.ShowDialog($form) -eq 'OK') { $sender.Tag.Text = $dialog.SelectedPath }
+            $paths = @(Get-FolderPaths $target.Text)
+            if ($paths.Count) { $dialog.SelectedPath = $paths[-1] }
+            if ($dialog.ShowDialog($form) -eq 'OK') {
+                if (-not $target.Multiline) {
+                    $target.Text = $dialog.SelectedPath
+                } elseif ($paths -notcontains $dialog.SelectedPath) {
+                    $target.Lines = @($paths + $dialog.SelectedPath)
+                    $target.SelectionStart = $target.TextLength
+                    $target.ScrollToCaret()
+                }
+            }
         } finally { $dialog.Dispose() }
     })
     $layout.Controls.Add($label, 0, $row)
@@ -41,9 +61,13 @@ function Add-FolderRow($caption, $initialPath, $row) {
     $inputBox
 }
 
+function Get-FolderPaths([string]$text) {
+    $text -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+}
+
 $defaultRecordings = Join-Path $PSScriptRoot '20261029\Data'
 if (-not (Test-Path -LiteralPath $defaultRecordings -PathType Container)) { $defaultRecordings = '' }
-$recordingsFolder = Add-FolderRow 'Recordings folder' $defaultRecordings 0
+$recordingsFolder = Add-FolderRow 'Recording folders' $defaultRecordings 0 -Multiple
 $xmlFolder = Add-FolderRow 'Calibration XML folder' 'E:\temp' 1
 $toolbar = New-Object Windows.Forms.FlowLayoutPanel -Property @{
     Dock = 'Fill'; WrapContents = $true; AutoSize = $true; AutoSizeMode = 'GrowAndShrink'
@@ -52,7 +76,7 @@ $layout.Controls.Add($toolbar, 0, 2)
 $layout.SetColumnSpan($toolbar, 3)
 $buttons = @{}
 $actionGroups = [ordered]@{
-    'Recordings' = @('Load folder', 'Select all', 'Clear selection')
+    'Recordings' = @('Load folders', 'Select all', 'Clear selection')
     'Calibration attachments' = @('Check attachment', 'Attach to selected', 'Replace to selected', 'Extract calibration files')
     'Streams' = @('Analyze recording', 'Check sample readability', 'Repair recordings')
 }
@@ -98,9 +122,11 @@ foreach ($title in $actionGroups.Keys) {
 $split = New-Object Windows.Forms.SplitContainer -Property @{ Dock = 'Fill'; SplitterWidth = 8 }
 $layout.Controls.Add($split, 0, 3)
 $layout.SetColumnSpan($split, 3)
-$recordings = New-Object Windows.Forms.CheckedListBox -Property @{
-    Dock = 'Fill'; CheckOnClick = $true; DisplayMember = 'Name'; IntegralHeight = $false; HorizontalScrollbar = $true
+$recordings = New-Object Windows.Forms.ListView -Property @{
+    Dock = 'Fill'; CheckBoxes = $true; View = 'Details'; HeaderStyle = 'None'; FullRowSelect = $true
+    MultiSelect = $false; AccessibleName = 'Recordings'
 }
+[void]$recordings.Columns.Add('Recording')
 $split.Panel1.Controls.Add($recordings)
 $output = New-Object Windows.Forms.RichTextBox -Property @{
     Dock = 'Fill'; ReadOnly = $true; BackColor = [Drawing.Color]::White; DetectUrls = $false
@@ -135,15 +161,50 @@ function Write-Result($line) {
 
 function Load-Recordings {
     $recordings.Items.Clear()
-    if (-not $recordingsFolder.Text.Trim()) { $status.Text = 'Select a recordings folder.'; return }
-    try {
-        $folder = Get-Item -LiteralPath $recordingsFolder.Text.Trim()
-        if (-not $folder.PSIsContainer) { throw 'Select a recordings folder.' }
-        foreach ($file in (Get-ChildItem -LiteralPath $folder.FullName -Filter '*.adtfdat' -File | Where-Object Extension -eq '.adtfdat' | Sort-Object Name)) {
-            [void]$recordings.Items.Add($file)
+    $paths = @(Get-FolderPaths $recordingsFolder.Text)
+    if (-not $paths.Count) { $status.Text = 'Select at least one recording folder.'; return }
+
+    $filesByPath = @{}
+    $scanErrorCount = 0
+    foreach ($path in $paths) {
+        $folderErrors = @()
+        $found = $false
+        try {
+            $folder = Get-Item -LiteralPath $path -Force
+            if (-not $folder.PSIsContainer -or $folder.PSProvider.Name -ne 'FileSystem') { throw "Not a recording folder: $path" }
+            Get-ChildItem -LiteralPath $folder.FullName -Filter '*.adtfdat' -File -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable +folderErrors |
+                Where-Object Extension -eq '.adtfdat' | ForEach-Object {
+                    $filesByPath[$_.FullName] = $_
+                    $found = $true
+                }
+        } catch { $folderErrors += $_ }
+        if ($folderErrors.Count) {
+            $scanErrorCount += $folderErrors.Count
+            Write-Result "Error: Could not fully scan $path"
+            foreach ($folderError in $folderErrors) {
+                Write-Result ('Error: ' + $folderError.Exception.Message)
+                if ($folderError.Exception -is [System.Management.Automation.DriveNotFoundException]) {
+                    Write-Result 'Use the full network path (\\server\share\...) or reconnect the drive in the Windows session running the GUI.'
+                }
+            }
+        } elseif (-not $found) {
+            Write-Result "WARNING: No .adtfdat files found under $path"
         }
-        $status.Text = "$($recordings.Items.Count) recordings"
-    } catch { $status.Text = $_.Exception.Message }
+    }
+    $recordings.BeginUpdate()
+    try {
+        foreach ($file in ($filesByPath.Values | Sort-Object Name, FullName)) {
+            $row = $recordings.Items.Add(('{0}  [{1}]' -f $file.Name, $file.DirectoryName))
+            $row.Tag = @{ File = $file; FailedChecks = @{} }
+        }
+    } finally { $recordings.EndUpdate() }
+    $recordings.AutoResizeColumn(0, 'ColumnContent')
+    $status.Text = "$($recordings.Items.Count) recordings"
+    if ($scanErrorCount) {
+        $status.Text += " ($scanErrorCount scan errors; see results)"
+    } elseif (-not $recordings.Items.Count) {
+        $status.Text += ' (see results)'
+    }
 }
 
 function Set-OperationRunning([bool]$running) {
@@ -155,8 +216,8 @@ function Set-OperationRunning([bool]$running) {
 
 function Start-NextRecording {
     while (-not $state.StopRequested -and $state.Queue.Count) {
-        $item = $state.Queue.Dequeue()
-        $state.Current = $item
+        $state.Current = $state.Queue.Dequeue()
+        $item = $state.Current.Tag.File
         $archive = $null
         Write-Result "[$($state.Mode)] $($item.Name)"
         $status.Text = "$($state.Mode): $($item.Name) ($($state.Total - $state.Queue.Count) of $($state.Total))"
@@ -222,14 +283,14 @@ function Start-NextRecording {
 }
 
 function Start-Operation($mode) {
-    $items = @($recordings.CheckedItems)
-    if (-not $items.Count) { $status.Text = 'No ADTFDAT file is selected.'; return }
+    $rows = @($recordings.CheckedItems)
+    if (-not $rows.Count) { $status.Text = 'No ADTFDAT file is selected.'; return }
     if ($mode -eq 'Repair') {
         if (-not $referencePath.Text.Trim()) { $status.Text = 'Choose a reference recording in the Streams group.'; return }
         try {
             $reference = Get-Item -LiteralPath $referencePath.Text.Trim()
             if ($reference.PSIsContainer -or $reference.Extension -ne '.adtfdat') { throw 'Choose an ADTFDAT reference recording.' }
-            if ($items.FullName -contains $reference.FullName) { throw 'The reference recording cannot also be selected for repair.' }
+            if ($rows.Where({ $_.Tag.File.FullName -eq $reference.FullName }).Count) { throw 'The reference recording cannot also be selected for repair.' }
             $state.ReferencePath = $reference.FullName
             $state.RepairOutputPath = ''
             if ($repairOutputPath.Text.Trim()) {
@@ -251,9 +312,9 @@ function Start-Operation($mode) {
     }
     $output.Clear()
     $state.Queue = New-Object 'System.Collections.Generic.Queue[object]'
-    foreach ($item in $items) { $state.Queue.Enqueue($item) }
+    foreach ($row in $rows) { $state.Queue.Enqueue($row) }
     $state.Mode = $mode
-    $state.Total = $items.Count
+    $state.Total = $rows.Count
     $state.Finished = 0
     $state.Issues = 0
     $state.StopRequested = $false
@@ -272,7 +333,18 @@ $timer.Add_Tick({
         }
     }
     $cancelled = $state.StopRequested -and $state.Process.ExitCode -eq 2
-    if (-not $cancelled) { $state.Finished++ }
+    if (-not $cancelled) {
+        $state.Finished++
+        if ($state.Mode -in @('Check', 'Analyze recording', 'Check sample readability')) {
+            $row = $state.Current
+            if ($state.Process.ExitCode -ne 0) {
+                $row.Tag.FailedChecks[$state.Mode] = $true
+            } else {
+                $row.Tag.FailedChecks.Remove($state.Mode)
+            }
+            $row.ForeColor = if ($row.Tag.FailedChecks.Count) { [Drawing.Color]::Firebrick } else { $recordings.ForeColor }
+        }
+    }
     if (-not $cancelled -and $state.Process.ExitCode -ne 0) {
         $state.Issues++
         if ($state.Mode -in @('Attach', 'Replace')) { Write-Result 'FAILED: Attachment was not completed.' }
@@ -284,9 +356,9 @@ $timer.Add_Tick({
     Start-NextRecording
 })
 
-$buttons['Load folder'].Add_Click({ Load-Recordings })
-$buttons['Select all'].Add_Click({ for ($index = 0; $index -lt $recordings.Items.Count; $index++) { $recordings.SetItemChecked($index, $true) } })
-$buttons['Clear selection'].Add_Click({ for ($index = 0; $index -lt $recordings.Items.Count; $index++) { $recordings.SetItemChecked($index, $false) } })
+$buttons['Load folders'].Add_Click({ Load-Recordings })
+$buttons['Select all'].Add_Click({ foreach ($row in $recordings.Items) { $row.Checked = $true } })
+$buttons['Clear selection'].Add_Click({ foreach ($row in $recordings.Items) { $row.Checked = $false } })
 $buttons['Check attachment'].Add_Click({ Start-Operation 'Check' })
 $buttons['Extract calibration files'].Add_Click({ Start-Operation 'Extract' })
 $buttons['Analyze recording'].Add_Click({ Start-Operation 'Analyze recording' })
@@ -296,8 +368,11 @@ $browseReference.Add_Click({
         Title = 'Choose a reference recording'; Filter = 'ADTF recordings (*.adtfdat)|*.adtfdat'; CheckFileExists = $true
     }
     try {
-        if (Test-Path -LiteralPath $recordingsFolder.Text -PathType Container) {
-            $dialog.InitialDirectory = $recordingsFolder.Text
+        foreach ($path in (Get-FolderPaths $recordingsFolder.Text)) {
+            if (Test-Path -LiteralPath $path -PathType Container -ErrorAction SilentlyContinue) {
+                $dialog.InitialDirectory = $path
+                break
+            }
         }
         if ($dialog.ShowDialog($form) -eq 'OK') { $referencePath.Text = $dialog.FileName }
     } finally { $dialog.Dispose() }
@@ -320,7 +395,7 @@ $stopButton.Add_Click({
         $status.Text = "Stopping $($state.Mode) after the current step..."
     } catch { Write-Result ('Error: Could not request stop. ' + $_.Exception.Message) }
 })
-$recordingsFolder.Add_TextChanged({ $recordings.Items.Clear(); $status.Text = 'Load the selected recordings folder.' })
+$recordingsFolder.Add_TextChanged({ $recordings.Items.Clear(); $status.Text = 'Load the selected recording folders.' })
 $form.Add_Shown({ $split.SplitterDistance = [int]($split.Width * 0.36) })
 $form.Add_FormClosing({ param($sender, $eventArgs) if ($timer.Enabled) { $eventArgs.Cancel = $true } })
 Load-Recordings
