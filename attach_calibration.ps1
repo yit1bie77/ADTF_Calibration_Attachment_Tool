@@ -1,4 +1,4 @@
-param([switch]$Replace)
+param([switch]$Replace, [switch]$Remove)
 
 $ErrorActionPreference = 'Stop'
 
@@ -55,7 +55,9 @@ try {
     }
     $xmlFiles = @(Get-ChildItem Env: | Where-Object { $_.Name -match '^XML_FILE_[1-9]\d*$' -and $_.Value } |
         ForEach-Object { Get-Item -LiteralPath $_.Value })
-    if ($env:XML_FOLDER) {
+    if ($Remove) {
+        $xmlFiles = @()
+    } elseif ($env:XML_FOLDER) {
         $xmlFiles = @(Get-ChildItem -LiteralPath $env:XML_FOLDER -Filter '*.xml' -File | Where-Object Extension -eq '.xml')
         if (-not $xmlFiles.Count) { throw "No XML files in: $env:XML_FOLDER" }
     } elseif (-not $xmlFiles.Count) {
@@ -85,7 +87,18 @@ try {
     if ($hadOriginal) {
         $existingEntries = @(Get-ArchiveEntries $originalArchive)
         Exit-IfStopped
-        if ($Replace) {
+        if ($Remove) {
+            $removedEntries = @($existingEntries | Where-Object { $_ -match '\.xml$' })
+            if (-not $removedEntries.Count) {
+                Write-Output "No attached XML files to remove: $($recording.FullName)"
+                $existingEntries
+                exit 0
+            }
+            $exclusions = foreach ($entry in $removedEntries) { '--exclude=' + $entry.Replace('[', '[[]') }
+            & $tar -cf $updatedTar @exclusions "@$originalArchive"
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot rebuild the attachment archive.' }
+            $retainedEntries = @($existingEntries | Where-Object { $removedEntries -cnotcontains $_ })
+        } elseif ($Replace) {
             $candidateEntries = @($newEntries.Keys | Sort-Object)
             $attachedXml = @($existingEntries | Where-Object { $_ -match '\.xml$' } | Sort-Object)
             $timestampedPath = '^calibration_folder/[0-9]{8}T[0-9]{6}_(?<camera>[^/]+\.xml)$'
@@ -131,6 +144,10 @@ try {
         }
         $tarMode = '-rf'
     } else {
+        if ($Remove) {
+            Write-Output "No attachment archive to remove XML files from: $($recording.FullName)"
+            exit 0
+        }
         if ($Replace) { throw 'This recording has no attachment archive to replace calibration XML in.' }
         $tarMode = '-cf'
     }
@@ -139,8 +156,10 @@ try {
         Exit-IfStopped
         Copy-Item -LiteralPath $newEntries[$entry] -Destination $staging
     }
-    & $tar $tarMode $updatedTar -C $work @($newEntries.Keys)
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot pack the XML attachments.' }
+    if ($newEntries.Count) {
+        & $tar $tarMode $updatedTar -C $work @($newEntries.Keys)
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot pack the XML attachments.' }
+    }
     Exit-IfStopped
     Copy-GzipArchive $updatedTar $updatedArchive -Compress
 
@@ -157,8 +176,8 @@ try {
         throw "The archive in the modified recording differs from the archive written ($writtenSize bytes written, $readSize bytes read back)."
     }
     $entries = @(Get-ArchiveEntries $verificationArchive)
-    if ($Replace) {
-        $expectedEntries = $retainedEntries + @($newEntries.Keys)
+    if ($Replace -or $Remove) {
+        $expectedEntries = @($retainedEntries) + @($newEntries.Keys)
         if (Compare-Object -ReferenceObject $expectedEntries -DifferenceObject $entries -CaseSensitive) {
             throw 'Verification found missing or unexpected attachment entries after replacement.'
         }
@@ -170,6 +189,7 @@ try {
     $verified = $true
     Write-Output "Verified recording: $($recording.FullName)"
     if ($Replace) { $renamedEntries | Write-Output }
+    if ($Remove) { "Removed $($removedEntries.Count) XML attachment(s)." }
     $entries
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)

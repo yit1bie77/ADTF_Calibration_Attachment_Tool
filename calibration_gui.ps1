@@ -77,7 +77,7 @@ $layout.SetColumnSpan($toolbar, 3)
 $buttons = @{}
 $actionGroups = [ordered]@{
     'Recordings' = @('Load folders', 'Select all', 'Clear selection')
-    'Calibration attachments' = @('Check attachment', 'Attach to selected', 'Replace to selected', 'Extract calibration files')
+    'Calibration attachments' = @('Check attachment', 'Attach to selected', 'Replace to selected', 'Remove attached XML', 'Extract calibration files')
     'Streams' = @('Analyze recording', 'Check sample readability', 'Repair recordings')
 }
 foreach ($title in $actionGroups.Keys) {
@@ -245,7 +245,7 @@ function Start-NextRecording {
             } else {
                 $scriptFile = Join-Path $PSScriptRoot 'attach_calibration.ps1'
                 $info.EnvironmentVariables['ADTF_FILE'] = $item.FullName
-                $info.EnvironmentVariables['XML_FOLDER'] = $state.XmlPath
+                if ($state.Mode -ne 'Remove') { $info.EnvironmentVariables['XML_FOLDER'] = $state.XmlPath }
                 foreach ($key in @($info.EnvironmentVariables.Keys)) {
                     if ($key -match '^XML_FILE(?:_[1-9]\d*)?$') { $info.EnvironmentVariables.Remove($key) }
                 }
@@ -253,6 +253,7 @@ function Start-NextRecording {
             $info.Arguments = '-NoProfile -NonInteractive -File "{0}"' -f $scriptFile
             if ($state.Mode -eq 'Extract') { $info.Arguments += ' -Extract' }
             if ($state.Mode -eq 'Replace') { $info.Arguments += ' -Replace' }
+            if ($state.Mode -eq 'Remove') { $info.Arguments += ' -Remove' }
             if ($state.Mode -eq 'Check sample readability') { $info.Arguments += ' -CheckReadability' }
             if ($state.Mode -eq 'Repair') { $info.Arguments += ' -Repair' }
             $state.Process = [Diagnostics.Process]::Start($info)
@@ -267,7 +268,7 @@ function Start-NextRecording {
     }
     $timer.Stop()
     Set-OperationRunning $false
-    if ($state.Mode -in @('Attach', 'Replace', 'Repair')) { Load-Recordings }
+    if ($state.Mode -in @('Attach', 'Replace', 'Remove', 'Repair')) { Load-Recordings }
     if ($state.StopRequested) {
         Remove-Item -LiteralPath $state.StopFile -Force -ErrorAction SilentlyContinue
         $message = if ($state.Finished -lt $state.Total) {
@@ -299,6 +300,12 @@ function Start-Operation($mode) {
                 $state.RepairOutputPath = $destination.FullName
             }
         } catch { $status.Text = $_.Exception.Message; return }
+    }
+    if ($mode -eq 'Remove') {
+        $answer = [Windows.Forms.MessageBox]::Show($form,
+            "Remove all attached XML files from $($rows.Count) selected recording(s)?`nThe recordings are modified in place.",
+            'Remove attached XML', 'YesNo', 'Warning')
+        if ($answer -ne 'Yes') { return }
     }
     if ($mode -in @('Attach', 'Replace', 'Extract')) {
         try {
@@ -347,7 +354,7 @@ $timer.Add_Tick({
     }
     if (-not $cancelled -and $state.Process.ExitCode -ne 0) {
         $state.Issues++
-        if ($state.Mode -in @('Attach', 'Replace')) { Write-Result 'FAILED: Attachment was not completed.' }
+        if ($state.Mode -in @('Attach', 'Replace', 'Remove')) { Write-Result 'FAILED: Attachment was not completed.' }
     }
     $state.Process.Dispose()
     $state.Process = $null
@@ -387,6 +394,7 @@ $browseRepairOutput.Add_Click({
 })
 $buttons['Attach to selected'].Add_Click({ Start-Operation 'Attach' })
 $buttons['Replace to selected'].Add_Click({ Start-Operation 'Replace' })
+$buttons['Remove attached XML'].Add_Click({ Start-Operation 'Remove' })
 $stopButton.Add_Click({
     try {
         [IO.File]::WriteAllText($state.StopFile, '')
