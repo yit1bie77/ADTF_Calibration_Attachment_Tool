@@ -80,16 +80,14 @@ try {
     $updatedTar = Join-Path $work 'updated.tar'
     $updatedArchive = Join-Path $work 'updated.tar.gz'
     $verificationArchive = Join-Path $work 'verified.tar.gz'
-    $tarSources = @()
-
     $hadOriginal = Read-AttachedArchive $dattool $recording.FullName $originalArchive
     Exit-IfStopped
     if ($hadOriginal) {
         $existingEntries = @(Get-ArchiveEntries $originalArchive)
         Exit-IfStopped
-        if ($Remove) {
+        if ($Remove -or $Replace) {
             $removedEntries = @($existingEntries | Where-Object { $_ -match '\.xml$' })
-            if (-not $removedEntries.Count) {
+            if ($Remove -and -not $removedEntries.Count) {
                 Write-Output "No attached XML files to remove: $($recording.FullName)"
                 $existingEntries
                 exit 0
@@ -97,44 +95,6 @@ try {
             $exclusions = foreach ($entry in $removedEntries) { '--exclude=' + $entry.Replace('[', '[[]') }
             & $tar -cf $updatedTar @exclusions "@$originalArchive"
             if ($LASTEXITCODE -ne 0) { throw 'Cannot rebuild the attachment archive.' }
-            $retainedEntries = @($existingEntries | Where-Object { $removedEntries -cnotcontains $_ })
-        } elseif ($Replace) {
-            $candidateEntries = @($newEntries.Keys | Sort-Object)
-            $attachedXml = @($existingEntries | Where-Object { $_ -match '\.xml$' } | Sort-Object)
-            $timestampedPath = '^calibration_folder/[0-9]{8}T[0-9]{6}_(?<camera>[^/]+\.xml)$'
-            $removedEntries = New-Object 'System.Collections.Generic.List[string]'
-            $renamedEntries = New-Object 'System.Collections.Generic.List[string]'
-            foreach ($entry in $candidateEntries) {
-                $oldEntry = $null
-                if ($existingEntries -ccontains $entry) {
-                    $oldEntry = $entry
-                } elseif ($entry -cmatch $timestampedPath) {
-                    $camera = $Matches.camera
-                    $matchingEntries = @($attachedXml | Where-Object {
-                        $_ -cmatch $timestampedPath -and $Matches.camera -ceq $camera
-                    })
-                    if ($matchingEntries.Count -gt 1) {
-                        throw "Ambiguous replacement for $entry. Matching attachments: $($matchingEntries -join ', ')"
-                    }
-                    if ($matchingEntries.Count -eq 1) { $oldEntry = $matchingEntries[0] }
-                }
-                if (-not $oldEntry) { $newEntries.Remove($entry); continue }
-                if ($removedEntries -ccontains $oldEntry) {
-                    throw "Multiple selected XML files match $oldEntry. Keep only the intended replacement in the calibration folder."
-                }
-                $removedEntries.Add($oldEntry)
-                if ($oldEntry -cne $entry) { $renamedEntries.Add("Replaced $oldEntry with $entry") }
-            }
-            if (-not $newEntries.Count) {
-                $attachedPaths = if ($attachedXml.Count) { $attachedXml -join ', ' } else { '(none)' }
-                throw ("No existing calibration XML paths match the selected folder by exact path or camera suffix.`n" +
-                    "XML paths in recording: $attachedPaths`nXML paths offered: $($candidateEntries -join ', ')")
-            }
-            $exclusions = foreach ($entry in $removedEntries) { '--exclude=' + $entry.Replace('[', '[[]') }
-            $tarSources = @($exclusions) + "@$originalArchive"
-            & $tar -cf $updatedTar @tarSources
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot rebuild the attachment archive.' }
-            $tarSources = @()
             $retainedEntries = @($existingEntries | Where-Object { $removedEntries -cnotcontains $_ })
         } else {
             foreach ($entry in $newEntries.Keys) {
@@ -188,7 +148,7 @@ try {
 
     $verified = $true
     Write-Output "Verified recording: $($recording.FullName)"
-    if ($Replace) { $renamedEntries | Write-Output }
+    if ($Replace) { "Removed $($removedEntries.Count) XML attachment(s); added $($newEntries.Count)." }
     if ($Remove) { "Removed $($removedEntries.Count) XML attachment(s)." }
     $entries
 } catch {

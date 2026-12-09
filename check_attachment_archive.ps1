@@ -107,10 +107,16 @@ if (-not $recordingDate) {
 
 $datePattern = '(?<![0-9])' + $recordingDate + '(?:(?:[01][0-9]|2[0-3])[0-5][0-9](?:[0-5][0-9])?)?(?![0-9])'
 
-if ($xmlNames -match $datePattern) {
+$mismatchedXmlNames = @($xmlNames -notmatch $datePattern)
+if ($mismatchedXmlNames.Count -eq 0) {
     Write-Host 'OK' -ForegroundColor Green
     exit 0
 }
 
-Write-Host ('WARNING: XML attachments were found, but none of their filenames match the recording date ({0}).' -f $recordingDate) -ForegroundColor Yellow
+if ($mismatchedXmlNames.Count -eq $xmlNames.Count) {
+    Write-Host ('WARNING: XML attachments were found, but none of their filenames match the recording date ({0}).' -f $recordingDate) -ForegroundColor Yellow
+} else {
+    Write-Host ('WARNING: Some attached XML filenames do not match the recording date ({0}):' -f $recordingDate) -ForegroundColor Yellow
+    $mismatchedXmlNames | ForEach-Object { Write-Host ('  {0}' -f $_) -ForegroundColor Yellow }
+}
 exit 1
